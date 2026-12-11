@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Display;
+use std::future::Future;
 use std::io;
 use std::io::BufRead;
 use std::io::Cursor;
@@ -9,9 +10,11 @@ use std::io::Write;
 use std::process::Stdio;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use futures::future::pending;
 use named_lock::NamedLock;
 use named_lock::NamedLockGuard;
 use tokio::io::AsyncBufReadExt;
@@ -19,6 +22,7 @@ use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::spawn;
+use tokio::sync::mpsc;
 
 const COLOR_ESCAPES: &[&'static str] = &[
     "\x1b[1;33m", // bright yellow
@@ -54,10 +58,11 @@ pub(crate) struct Containers {
     containers: BTreeSet<String>,
     kill_on_exit: Child,
     longest_name: Arc<AtomicUsize>,
+    unexpected_exit: mpsc::Sender<anyhow::Error>,
 }
 
 impl Containers {
-    pub async fn new() -> anyhow::Result<Self> {
+    pub async fn new() -> anyhow::Result<(Self, impl Future<Output = anyhow::Error>)> {
         // We create all of the podman resources with stable names because it's possible for them to
         // be left as orphans, so we want the next test run to clean up after them if so.
         //
@@ -107,15 +112,31 @@ impl Containers {
             .stderr(Stdio::null())
             .spawn()?;
 
-        Ok(Self {
-            label: label.to_string(),
-            flock,
-            main_network_name,
-            color_idx: 0,
-            containers: BTreeSet::new(),
-            kill_on_exit,
-            longest_name: Arc::new(AtomicUsize::new(0)),
-        })
+        let (unexpected_exit, mut unexpected_exit_recv) = mpsc::channel(1);
+
+        Ok((
+            Self {
+                label: label.to_string(),
+                flock,
+                main_network_name,
+                color_idx: 0,
+                containers: BTreeSet::new(),
+                kill_on_exit,
+                longest_name: Arc::new(AtomicUsize::new(0)),
+                unexpected_exit,
+            },
+            async move {
+                if let Some(err) = unexpected_exit_recv.recv().await {
+                    err
+                } else {
+                    // Being here implies that all of the senders have dropped, which means that
+                    // none of them will ever exit unexpectedly in the future, so our job is just to
+                    // block forever.
+                    pending::<()>().await;
+                    unreachable!();
+                }
+            },
+        ))
     }
 
     pub fn new_container(&mut self, name: impl Into<String>) -> ContainerBuilder<'_> {
@@ -176,7 +197,6 @@ impl<'a> ContainerBuilder<'a> {
         self
     }
 
-    // TODO: need to plumb these through the network proxy
     pub fn port(mut self, port: u16) -> Self {
         self.ports.insert(port);
         self
@@ -280,34 +300,59 @@ impl<'a> ContainerBuilder<'a> {
                 prefix_writer.write_line(&mut io::stderr().lock(), "<stderr closed>");
             }
         });
+        let state_mutex = Arc::new(Mutex::new(ContainerState::Running {
+            unexpected_exit: self.parent.unexpected_exit.clone(),
+        }));
         spawn({
             let prefix_writer = prefix_writer.clone();
+            let name = self.name.clone();
+            let state_mutex = Arc::clone(&state_mutex);
             async move {
-                match proc.wait().await {
+                let err = match proc.wait().await {
                     Ok(exit_status) => {
+                        let exit_code = exit_status.code().unwrap();
                         prefix_writer.write_line(
                             &mut io::stderr().lock(),
-                            &format!("process exited with code {}", exit_status.code().unwrap()),
+                            &format!("process exited with code {}", exit_code),
                         );
+                        anyhow!("container {} exited with code {}", name, exit_code)
                     }
                     Err(err) => {
                         prefix_writer.write_line(
                             &mut io::stderr().lock(),
                             &format!("error while waiting for process: {:?}", err),
                         );
+                        anyhow!("error while waiting for container {}", name)
                     }
+                };
+
+                let state = state_mutex.lock().unwrap();
+                if let ContainerState::Running {
+                    ref unexpected_exit,
+                } = *state
+                {
+                    // try_send only doesn't send if the buffer is full, which means another error
+                    // already made it through and only one is ever taken.
+                    //
+                    // It only errors if the receiver dropped, which means nobody cares about this
+                    // error.
+                    let _ = unexpected_exit.try_send(err);
                 }
             }
         });
 
         self.parent.containers.insert(self.name.clone());
 
-        Ok(Container { name: self.name })
+        Ok(Container {
+            name: self.name,
+            state: state_mutex,
+        })
     }
 }
 
 pub(crate) struct Container {
     name: String,
+    state: Arc<Mutex<ContainerState>>,
 }
 
 impl Container {
@@ -334,9 +379,20 @@ impl Container {
     }
 
     pub async fn kill(self) -> anyhow::Result<()> {
+        {
+            let mut state = self.state.lock().unwrap();
+            *state = ContainerState::Killed;
+        }
         run(Command::new("podman").arg("kill").arg(&self.name)).await?;
         Ok(())
     }
+}
+
+enum ContainerState {
+    Running {
+        unexpected_exit: mpsc::Sender<anyhow::Error>,
+    },
+    Killed,
 }
 
 #[derive(Clone)]
@@ -454,15 +510,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn containers() -> anyhow::Result<()> {
+    async fn containers_spawn() -> anyhow::Result<()> {
         let _ = pretty_env_logger::try_init();
-        let mut containers = Containers::new().await?;
+        let (mut containers, _) = Containers::new().await?;
         let _node0 = containers
             .new_container("node0".to_string())
             .arg("bash")
             .arg("-c")
             .arg("echo hello world")
             .spawn()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unexpected_exit() -> anyhow::Result<()> {
+        let _ = pretty_env_logger::try_init();
+        let (mut containers, unexpected_exit) = Containers::new().await?;
+        let _node0 = containers
+            .new_container("node0".to_string())
+            .arg("bash")
+            .arg("-c")
+            .arg("exit 1")
+            .spawn()?;
+
+        let err = unexpected_exit.await;
+        assert!(err.to_string().contains("exited with code 1"));
+
         Ok(())
     }
 }

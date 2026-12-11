@@ -776,6 +776,7 @@ mod tests {
 
     use obsidian_external::mem::MemJournals;
     use obsidian_external::mem::MemStorage;
+    use tokio::select;
 
     use super::strongly_connected_components;
     use super::EdgeType;
@@ -824,8 +825,10 @@ mod tests {
             .unwrap();
         let _ = pretty_env_logger::try_init();
 
+        let (nodes, container_exited) = SubprocessNodes::new().await?;
+
         let obs = ObsidianForTestBuilder::new()
-            .nodes(Box::new(SubprocessNodes::new().await?))
+            .nodes(Box::new(nodes))
             .n_shards(2)
             .build()
             .await?;
@@ -837,7 +840,14 @@ mod tests {
         let gateway =
             GatewayClient::connect(format!("http://localhost:{}", some_node_id.port)).await?;
 
-        test_workload_append(Arc::new(gateway)).await
+        select! {
+            _ = test_workload_append(Arc::new(gateway)) => {},
+            err = container_exited => {
+                return Err(err);
+            }
+        }
+
+        Ok(())
     }
 
     async fn test_workload_append(obs: Arc<dyn Obsidian>) -> anyhow::Result<()> {

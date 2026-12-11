@@ -57,10 +57,10 @@ pub(crate) struct SubprocessNodes {
 }
 
 impl SubprocessNodes {
-    pub async fn new() -> anyhow::Result<Self> {
-        let mut containers = Containers::new().await?;
+    pub async fn new() -> anyhow::Result<(Self, impl Future<Output = anyhow::Error>)> {
+        let (mut containers, container_exited) = Containers::new().await?;
 
-        let _otel_container = containers
+        containers
             .new_container(OTEL_CONTAINER_NAME)
             .image(OTEL_IMAGE)
             .port(OTEL_UI_PORT)
@@ -68,7 +68,7 @@ impl SubprocessNodes {
             .port(OTEL_OTLP_HTTP_PORT)
             .spawn()?;
 
-        let _s3_container = containers
+        containers
             .new_container(S3MOCK_CONTAINER_NAME)
             .image(S3MOCK_IMAGE)
             .port(S3_PORT)
@@ -78,7 +78,7 @@ impl SubprocessNodes {
             )
             .spawn()?;
 
-        let _consul_container = containers
+        containers
             .new_container(CONSUL_CONTAINER_NAME)
             .image(CONSUL_IMAGE)
             .port(CONSUL_PORT)
@@ -102,7 +102,7 @@ impl SubprocessNodes {
             path
         })?;
 
-        let _journals_container = containers
+        containers
             .new_container(JOURNALS_CONTAINER_NAME)
             .port(JOURNALS_PORT)
             .mount(cargo_bin.to_string_lossy(), "/cargo-bin", true /*ro*/)
@@ -140,15 +140,18 @@ impl SubprocessNodes {
         ));
         let discovery = Arc::new(Discovery::new(Arc::clone(&inner_nodes) as Arc<dyn Nodes>));
 
-        Ok(Self {
-            cargo_bin,
+        Ok((
+            Self {
+                cargo_bin,
 
-            discovery,
-            inner_nodes,
-            containers,
-            next_port: NODE_PORTS_START,
-            nodes: HashMap::new(),
-        })
+                discovery,
+                inner_nodes,
+                containers,
+                next_port: NODE_PORTS_START,
+                nodes: HashMap::new(),
+            },
+            container_exited,
+        ))
     }
 }
 
