@@ -93,8 +93,9 @@ where
     ) -> Pin<Box<dyn Stream<Item = anyhow::Result<(JournalSeq, E)>> + Send + '_>> {
         Box::pin(try_stream! {
             let mut i = first;
+            let mut highest_seqno = self.highest_seqno.clone();
             loop {
-                let mut highest_seqno = self.highest_seqno.clone();
+                highest_seqno.borrow_and_update();
                 let mut r = Box::pin(self.read(i));
                 while let Some((seqno, entry)) = r.next().await.transpose()? {
                     yield (seqno, entry);
