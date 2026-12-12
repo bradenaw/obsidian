@@ -167,6 +167,7 @@ where
                     }
                 }
                 None => {
+                    // TODO: This could be behind.
                     snapshot_ts = safe_read_ts;
                 }
             }

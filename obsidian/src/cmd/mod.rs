@@ -1,5 +1,3 @@
-use std::net::IpAddr;
-use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use obsidian_common::JournalEntry;
@@ -24,6 +22,7 @@ use crate::meta::MetaSynced;
 use crate::node::Node;
 use crate::runtime::Nodes;
 use crate::runtime::Shards;
+use crate::telemetry::init_telemetry;
 use crate::NodeId;
 
 #[derive(clap::Parser, Debug)]
@@ -47,6 +46,8 @@ pub async fn cmd_main() -> anyhow::Result<()> {
         .install_default()
         .unwrap();
 
+    init_telemetry()?;
+
     let cli: Cli = clap::Parser::parse();
 
     match cli.command {
@@ -67,6 +68,9 @@ struct NodeArgs {
 
     #[arg(long)]
     s3_bucket: String,
+
+    #[arg(long)]
+    s3_disable_credentials: bool,
 
     #[arg(long)]
     consul_addr: String,
@@ -96,7 +100,7 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
 
     let discovery = Arc::new(Discovery::new(Arc::clone(&nodes) as Arc<dyn Nodes>));
 
-    let s3_client = if args.s3_addr.starts_with("http://[::1]:") {
+    let s3_client = if args.s3_disable_credentials {
         aws_sdk_s3::Client::from_conf(
             aws_sdk_s3::config::Builder::from(
                 &aws_config::from_env()
@@ -127,9 +131,9 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
 
     let meta_synced = Arc::new(MetaSynced::new(discovery.meta()));
 
-    let journals = JournalsClient::new(
-        pb::external::journals_client::JournalsClient::connect(args.journals_addr).await?,
-    );
+    let journals = JournalsClient::new(pb::external::journals_client::JournalsClient::new(
+        tonic::transport::Endpoint::from_shared(args.journals_addr)?.connect_lazy(),
+    ));
 
     let node = Node::new(
         args.node_id,
@@ -150,6 +154,10 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
 
     log::info!("starting to serve grpc");
     tonic::transport::Server::builder()
+        .layer(
+            tonic_tracing_opentelemetry::middleware::server::OtelGrpcLayer::default()
+                .filter(tonic_tracing_opentelemetry::middleware::filters::reject_healthcheck),
+        )
         .add_service(pb::internal::node_server::NodeServer::new(NodeServer::new(
             Arc::new(node),
         )))
@@ -168,8 +176,7 @@ struct TestJournalsArgs {
 }
 
 async fn cmd_test_journals(args: TestJournalsArgs) -> anyhow::Result<()> {
-    let addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    let listener = TcpListener::bind(format!("{}:{}", addr, args.port)).await?;
+    let listener = TcpListener::bind(format!("0.0.0.0:{}", args.port)).await?;
     log::info!(
         "running test journals on port {}",
         listener.local_addr()?.port(),
