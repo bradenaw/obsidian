@@ -48,8 +48,6 @@ pub async fn cmd_main() -> anyhow::Result<()> {
         .install_default()
         .unwrap();
 
-    init_telemetry()?;
-
     let cli: Cli = clap::Parser::parse();
 
     match cli.command {
@@ -85,6 +83,17 @@ struct NodeArgs {
 }
 
 async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
+    init_telemetry(
+        opentelemetry_sdk::Resource::builder()
+            .with_service_name("obsidian")
+            // There must be something that makes this process unique.
+            .with_attribute(opentelemetry::KeyValue::new(
+                "service.instance.id",
+                args.node_id.to_string(),
+            ))
+            .build(),
+    )?;
+
     let listener = TcpListener::bind(format!("0.0.0.0:{}", args.node_id.port)).await?;
 
     log::info!("starting {:?}", args.node_id);

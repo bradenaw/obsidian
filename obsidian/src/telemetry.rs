@@ -7,7 +7,10 @@ use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::UpDownCounter;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::KeyValue;
+use opentelemetry_sdk::metrics::Aggregation;
+use opentelemetry_sdk::metrics::InstrumentKind;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::Resource;
 use tokio::spawn;
 use tonic_middleware::Middleware;
 use tracing::info_span;
@@ -15,13 +18,29 @@ use tracing::Instrument as _;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-pub(crate) fn init_telemetry() -> anyhow::Result<()> {
+pub(crate) fn init_telemetry(resource: Resource) -> anyhow::Result<()> {
     let meter_exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_tonic()
         .build()?;
 
     let meter_provider = SdkMeterProvider::builder()
         .with_periodic_exporter(meter_exporter)
+        .with_resource(resource.clone())
+        // The incantation to make histograms use dynamically-chosen exponential buckets.
+        .with_view(|inst| {
+            if let InstrumentKind::Histogram = inst.kind() {
+                opentelemetry_sdk::metrics::Stream::builder()
+                    .with_aggregation(Aggregation::Base2ExponentialHistogram {
+                        max_size: 160,
+                        max_scale: 20,
+                        record_min_max: true,
+                    })
+                    .build()
+                    .ok()
+            } else {
+                None
+            }
+        })
         .build();
 
     opentelemetry::global::set_meter_provider(meter_provider);
@@ -47,6 +66,7 @@ pub(crate) fn init_telemetry() -> anyhow::Result<()> {
 
     let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_batch_exporter(otlp_exporter)
+        .with_resource(resource)
         .build();
 
     let tracer = tracer_provider.tracer("obsidian");
