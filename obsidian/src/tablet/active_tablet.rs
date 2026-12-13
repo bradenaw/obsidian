@@ -1,3 +1,4 @@
+use std::cmp::max;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -450,10 +451,8 @@ impl ActiveTabletInner {
         for (keyspace_id, key) in precond_keys {
             self.cleanup_precond_key(txid, keyspace_id, key).await?;
         }
-        for (keyspace_id, key) in mut_keys {
-            self.cleanup_pending_key(txid, tx_outcome, keyspace_id, key)
-                .await?;
-        }
+        self.cleanup_pending_keys(txid, tx_outcome, mut_keys)
+            .await?;
 
         Ok(())
     }
@@ -465,96 +464,114 @@ impl ActiveTabletInner {
         keyspace_id: KeyspaceId,
         key: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
-            anyhow::anyhow!("attempted cleanup of non-data keyspace {:?}", keyspace_id)
-        })?;
+        self.cleanup_pending_keys(txid, tx_outcome, BTreeSet::from([(keyspace_id, key)]))
+            .await
+    }
 
-        let _guard = self.inner.key_locks.write_lock(&key[..]).await;
+    async fn cleanup_pending_keys(
+        &self,
+        txid: Txid,
+        tx_outcome: TxOutcome,
+        keys: BTreeSet<Key>,
+    ) -> anyhow::Result<()> {
+        let mut promoted_any = false;
+        if let TxOutcome::Committed(commit_ts) = tx_outcome {
+            let _guard = self
+                .inner
+                .key_locks
+                .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
+                .await;
 
-        let (pending_ts, pending_mut) = match self
+            let mut promote_muts = BTreeMap::new();
+            for (keyspace_id, key_bytes) in &keys {
+                let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
+                    anyhow::anyhow!("attempted cleanup of non-data keyspace {:?}", keyspace_id)
+                })?;
+
+                // If it's a tombstone already then this was already cleaned up.
+                if let Some((pending_ts, RevisionValue::Regular(raw_pending_mut))) = self
+                    .inner
+                    .unsafe_get_latest_record(pending_keyspace_id, &key_bytes)
+                    .await?
+                {
+                    if commit_ts <= pending_ts {
+                        return Err(anyhow!(
+                            "commit_ts <= pending_ts: {} <= {}",
+                            commit_ts,
+                            pending_ts
+                        ));
+                    }
+
+                    let pending_mut = PendingMutation::decode(&raw_pending_mut)?;
+                    if pending_mut.txid != txid {
+                        // There is a pending mutation there but it's for a different transaction, which
+                        // presumably means the transaction we were here to clean up has already been
+                        // cleaned up and another one has already arrived.
+                        continue;
+                    }
+
+                    promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
+                }
+            }
+
+            if !promote_muts.is_empty() {
+                promoted_any = true;
+                self.inner.lsm.write(commit_ts, promote_muts).await?;
+            }
+        }
+
+        if promoted_any {
+            // Important: this fence protects against a race in scan. Without it, it would be
+            // possible for a scan to observe neither this promoted record nor the pending record,
+            // and elide this key entirely in its results: the scan reads the page of records, then
+            // we come and clean up, and then the scan looks for conflicts, not finding any because
+            // we already removed it.
+            //
+            // This fence guarantees that any concurrent scans complete before we remove the pending
+            // record.
+            //
+            // Do this without holding the key locks.
+            self.inner.scan_locks.cleanup_fence().await;
+        }
+
+        let _guard = self
             .inner
-            .unsafe_get_latest_record(pending_keyspace_id, &key)
-            .await?
-        {
-            Some((pending_ts, RevisionValue::Regular(raw_pending_mut))) => {
+            .key_locks
+            .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
+            .await;
+        let mut remove_pending_muts = BTreeMap::new();
+        let mut resolve_ts = Timestamp::ZERO;
+        for (keyspace_id, key_bytes) in &keys {
+            let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
+                anyhow::anyhow!("attempted cleanup of non-data keyspace {:?}", keyspace_id)
+            })?;
+
+            // If it's a tombstone already then this was already cleaned up.
+            if let Some((pending_ts, RevisionValue::Regular(raw_pending_mut))) = self
+                .inner
+                .unsafe_get_latest_record(pending_keyspace_id, &key_bytes)
+                .await?
+            {
                 let pending_mut = PendingMutation::decode(&raw_pending_mut)?;
                 if pending_mut.txid != txid {
                     // There is a pending mutation there but it's for a different transaction, which
                     // presumably means the transaction we were here to clean up has already been
                     // cleaned up and another one has already arrived.
-                    return Ok(());
+                    continue;
                 }
-                (pending_ts, pending_mut.m)
-            }
-            // The pending mutation has already been cleaned up.
-            Some((_, RevisionValue::Tombstone)) => return Ok(()),
-            // There isn't any pending mutation there, possibly because it's already been cleaned
-            // up and garbage collected.
-            None => return Ok(()),
-        };
-        let resolve_ts = match tx_outcome {
-            TxOutcome::Committed(commit_ts) => {
-                if commit_ts <= pending_ts {
-                    return Err(anyhow!(
-                        "commit_ts <= pending_ts: {} <= {}",
-                        commit_ts,
-                        pending_ts
-                    ));
-                }
-                commit_ts
-            }
-            TxOutcome::Aborted => Timestamp(pending_ts.0 + 1),
-        };
-        if let TxOutcome::Committed(_) = tx_outcome {
-            let mut promote_needed = true;
-            // Important for crash-safety: see if this part of the cleanup is already done.
-            if let Some((existing_ts, _)) = self
-                .inner
-                .unsafe_get_latest_record(keyspace_id, &key)
-                .await?
-            {
-                if existing_ts > resolve_ts {
-                    return Err(anyhow!(
-                        "can't clean up {:?}: newer record already present: {:?} > {:?}",
-                        key,
-                        existing_ts,
-                        resolve_ts
-                    ));
-                }
-                if existing_ts == resolve_ts {
-                    promote_needed = false;
-                }
-            }
 
-            if promote_needed {
-                self.inner
-                    .lsm
-                    .write(
-                        resolve_ts,
-                        BTreeMap::from([((keyspace_id, key.clone()), pending_mut)]),
-                    )
-                    .await?;
-                // Important: this fence protects against a race in scan. Without it, it would be
-                // possible for a scan to observe neither this promoted record nor the pending
-                // record, and elide this key entirely in its results: the scan reads the page of
-                // records, then we come and clean up, and then the scan looks for conflicts, not
-                // finding any because we already removed it.
-                //
-                // This fence guarantees that any concurrent scans complete before we remove the
-                // pending record.
-                //
-                // TODO: It'd be nice to release the key lock while we wait here, but then we need
-                // to acquire it and read again before removing the pending record below.
-                self.inner.scan_locks.cleanup_fence().await;
+                remove_pending_muts
+                    .insert((pending_keyspace_id, key_bytes.clone()), Mutation::Delete);
+                resolve_ts = max(resolve_ts, pending_ts.plus_one());
             }
         }
-        self.inner
-            .lsm
-            .write(
-                resolve_ts,
-                BTreeMap::from([((pending_keyspace_id, key.clone()), Mutation::Delete)]),
-            )
-            .await?;
+        if !remove_pending_muts.is_empty() {
+            self.inner
+                .lsm
+                .write(resolve_ts, remove_pending_muts)
+                .await?;
+        }
+
         Ok(())
     }
 
