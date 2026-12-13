@@ -23,6 +23,7 @@ use crate::meta::MetaSynced;
 use crate::node::Node;
 use crate::runtime::Nodes;
 use crate::runtime::Shards;
+use crate::storage::CachedStorage;
 use crate::telemetry::init_telemetry;
 use crate::telemetry::MetricsMiddleware;
 use crate::NodeId;
@@ -138,7 +139,12 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
         )
     };
 
-    let storage = S3Storage::new(s3_client, args.s3_bucket);
+    let storage = CachedStorage::new(
+        S3Storage::new(s3_client, args.s3_bucket),
+        4096, // page_size
+        512,  // stripe_size_pages
+        16,   // n_stripes
+    );
 
     let meta_synced = Arc::new(MetaSynced::new(discovery.meta()));
 
