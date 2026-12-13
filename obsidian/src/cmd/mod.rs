@@ -9,6 +9,7 @@ use obsidian_pb as pb;
 use rs_consul::Consul;
 use tokio::net::TcpListener;
 use tonic::transport::server::TcpIncoming;
+use tonic_middleware::MiddlewareLayer;
 
 use crate::discovery::Discovery;
 use crate::election::Proposal;
@@ -23,6 +24,7 @@ use crate::node::Node;
 use crate::runtime::Nodes;
 use crate::runtime::Shards;
 use crate::telemetry::init_telemetry;
+use crate::telemetry::MetricsMiddleware;
 use crate::NodeId;
 
 #[derive(clap::Parser, Debug)]
@@ -158,6 +160,7 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
             tonic_tracing_opentelemetry::middleware::server::OtelGrpcLayer::default()
                 .filter(tonic_tracing_opentelemetry::middleware::filters::reject_healthcheck),
         )
+        .layer(MiddlewareLayer::new(MetricsMiddleware::new()))
         .add_service(pb::internal::node_server::NodeServer::new(NodeServer::new(
             Arc::new(node),
         )))

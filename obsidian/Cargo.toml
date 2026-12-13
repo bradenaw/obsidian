@@ -52,6 +52,7 @@ tracing-subscriber = {
 }
 uuid = { version = "1.18.1", features = ["v4", "v7"] }
 tower = "0.5.3"
+tonic-middleware = "0.4.1"
 
 [dev-dependencies]
 proptest = "1.0.0"

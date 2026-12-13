@@ -186,7 +186,7 @@ impl TestNodes for SubprocessNodes {
             )
             .env("OTEL_EXPORTER_OTLP_INSECURE", "true")
             .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
-            .env("OTEL_METRIC_EXPORT_INTERVAL", "1000") // milliseconds
+            .env("OTEL_METRIC_EXPORT_INTERVAL", "5000") // milliseconds
             .env("OTEL_SERVICE_NAME", "obsidian")
             .env("OTEL_TRACES_SAMPLER", "parentbased_always_on")
             .env("RUST_BACKTRACE", "1")

@@ -1,8 +1,15 @@
 use std::time::Duration;
+use std::time::Instant;
 
+use async_trait::async_trait;
+use opentelemetry::metrics::Counter;
+use opentelemetry::metrics::Histogram;
+use opentelemetry::metrics::UpDownCounter;
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use tokio::spawn;
+use tonic_middleware::Middleware;
 use tracing::info_span;
 use tracing::Instrument as _;
 use tracing_subscriber::layer::SubscriberExt;
@@ -59,4 +66,92 @@ pub(crate) fn init_telemetry() -> anyhow::Result<()> {
         .init();
 
     Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct MetricsMiddleware {
+    responses: Counter<u64>,
+    in_flight: UpDownCounter<i64>,
+    duration_ms: Histogram<f64>,
+}
+
+impl MetricsMiddleware {
+    pub fn new() -> Self {
+        let meter = opentelemetry::global::meter("tonic");
+
+        Self {
+            responses: meter.u64_counter("grpc.responses").build(),
+            in_flight: meter.i64_up_down_counter("grpc.in_flight").build(),
+            duration_ms: meter.f64_histogram("grpc.duration").build(),
+        }
+    }
+}
+
+#[async_trait]
+impl<S> Middleware<S> for MetricsMiddleware
+where
+    S: tonic_middleware::ServiceBound,
+    S::Future: Send,
+{
+    async fn call(
+        &self,
+        req: tonic::codegen::http::Request<tonic::body::Body>,
+        mut service: S,
+    ) -> Result<tonic::codegen::http::Response<tonic::body::Body>, S::Error> {
+        let (service_name, method_name) = req
+            .uri()
+            .path()
+            .strip_prefix("/")
+            .unwrap_or("")
+            .split_once("/")
+            .unwrap_or(("Unknown", "Unknown"));
+
+        let mut labels = vec![
+            KeyValue::new("service", service_name.to_string()),
+            KeyValue::new("method", method_name.to_string()),
+        ];
+
+        self.in_flight.add(1, &labels);
+        let start = Instant::now();
+
+        let result = service.call(req).await;
+
+        let elapsed = start.elapsed();
+        self.in_flight.add(-1, &labels);
+
+        let code = result.as_ref().map_or(tonic::Code::Unknown, |resp| {
+            resp.headers()
+                .get("grpc-status")
+                .map(|s| tonic::Code::from_bytes(s.as_bytes()))
+                .unwrap_or(tonic::Code::Ok)
+        });
+
+        self.duration_ms.record(elapsed.as_millis_f64(), &labels);
+        labels.push(KeyValue::new("code", code_to_attribute(code)));
+        self.responses.add(1, &labels);
+
+        result
+    }
+}
+
+fn code_to_attribute(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "ok",
+        tonic::Code::Cancelled => "cancelled",
+        tonic::Code::Unknown => "unknown",
+        tonic::Code::InvalidArgument => "invalid_argument",
+        tonic::Code::DeadlineExceeded => "deadline_exceeded",
+        tonic::Code::NotFound => "not_found",
+        tonic::Code::AlreadyExists => "already_exists",
+        tonic::Code::PermissionDenied => "permission_denied",
+        tonic::Code::ResourceExhausted => "resource_exhausted",
+        tonic::Code::FailedPrecondition => "failed_precondition",
+        tonic::Code::Aborted => "aborted",
+        tonic::Code::OutOfRange => "out_of_range",
+        tonic::Code::Unimplemented => "unimplemented",
+        tonic::Code::Internal => "internal",
+        tonic::Code::Unavailable => "unavailable",
+        tonic::Code::DataLoss => "data_loss",
+        tonic::Code::Unauthenticated => "unauthenticated",
+    }
 }
