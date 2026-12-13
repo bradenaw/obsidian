@@ -480,51 +480,9 @@ impl ActiveTabletInner {
             .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
             .await;
 
-        if let TxOutcome::Committed(commit_ts) = tx_outcome {
-            let mut promote_muts = BTreeMap::new();
-            for (keyspace_id, key_bytes) in &keys {
-                let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
-                    anyhow::anyhow!("attempted cleanup of non-data keyspace {:?}", keyspace_id)
-                })?;
-
-                // If it's a tombstone already then this was already cleaned up.
-                if let Some((pending_ts, RevisionValue::Regular(raw_pending_mut))) = self
-                    .inner
-                    .unsafe_get_latest_record(pending_keyspace_id, &key_bytes)
-                    .await?
-                {
-                    let pending_mut = PendingMutation::decode(&raw_pending_mut)?;
-                    if pending_mut.txid != txid {
-                        // There is a pending mutation there but it's for a different transaction, which
-                        // presumably means the transaction we were here to clean up has already been
-                        // cleaned up and another one has already arrived.
-                        continue;
-                    }
-
-                    if commit_ts <= pending_ts {
-                        return Err(anyhow!(
-                            "commit_ts <= pending_ts: {} <= {}",
-                            commit_ts,
-                            pending_ts
-                        ));
-                    }
-
-                    promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
-                }
-            }
-
-            if !promote_muts.is_empty() {
-                self.inner.scan_locks.cleanup(
-                    txid,
-                    commit_ts,
-                    promote_muts.keys().cloned().collect(),
-                );
-                self.inner.lsm.write(commit_ts, promote_muts).await?;
-            }
-        }
-
+        let mut promote_muts = BTreeMap::new();
         let mut remove_pending_muts = BTreeMap::new();
-        let mut resolve_ts = Timestamp::ZERO;
+        let mut remove_pending_muts_ts = Timestamp::ZERO;
         for (keyspace_id, key_bytes) in &keys {
             let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
                 anyhow::anyhow!("attempted cleanup of non-data keyspace {:?}", keyspace_id)
@@ -544,15 +502,48 @@ impl ActiveTabletInner {
                     continue;
                 }
 
+                if let TxOutcome::Committed(commit_ts) = tx_outcome {
+                    if commit_ts <= pending_ts {
+                        return Err(anyhow!(
+                            "commit_ts <= pending_ts: {} <= {}",
+                            commit_ts,
+                            pending_ts
+                        ));
+                    }
+
+                    if let Some((real_record_ts, _)) = self
+                        .inner
+                        .unsafe_get_latest_record(*keyspace_id, &key_bytes)
+                        .await?
+                    {
+                        // Make sure we haven't already written the upgraded record.
+                        if real_record_ts < commit_ts {
+                            promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
+                        }
+                    }
+                }
+
                 remove_pending_muts
                     .insert((pending_keyspace_id, key_bytes.clone()), Mutation::Delete);
-                resolve_ts = max(resolve_ts, pending_ts.plus_one());
+                remove_pending_muts_ts = max(remove_pending_muts_ts, pending_ts.plus_one());
             }
         }
+
+        if !promote_muts.is_empty() {
+            if let TxOutcome::Committed(commit_ts) = tx_outcome {
+                self.inner.scan_locks.cleanup(
+                    txid,
+                    commit_ts,
+                    promote_muts.keys().cloned().collect(),
+                );
+                self.inner.lsm.write(commit_ts, promote_muts).await?;
+            }
+        }
+
         if !remove_pending_muts.is_empty() {
             self.inner
                 .lsm
-                .write(resolve_ts, remove_pending_muts)
+                .write(remove_pending_muts_ts, remove_pending_muts)
                 .await?;
         }
 
