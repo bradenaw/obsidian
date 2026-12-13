@@ -1,4 +1,3 @@
-use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -11,10 +10,7 @@ use opentelemetry_sdk::metrics::Aggregation;
 use opentelemetry_sdk::metrics::InstrumentKind;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::Resource;
-use tokio::spawn;
 use tonic_middleware::Middleware;
-use tracing::info_span;
-use tracing::Instrument as _;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -44,21 +40,6 @@ pub(crate) fn init_telemetry(resource: Resource) -> anyhow::Result<()> {
         .build();
 
     opentelemetry::global::set_meter_provider(meter_provider);
-
-    let meter = opentelemetry::global::meter("obsidian");
-    let gauge = meter.u64_gauge("obsidian_hello_world").build();
-    gauge.record(1, &[]);
-    spawn(async {
-        loop {
-            let meter = opentelemetry::global::meter("obsidian");
-            let counter = meter.u64_counter("obsidian_hello_world_ctr").build();
-            counter.add(1, &[]);
-
-            tokio::time::sleep(Duration::from_millis(500))
-                .instrument(info_span!("test_span"))
-                .await;
-        }
-    });
 
     let otlp_exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
