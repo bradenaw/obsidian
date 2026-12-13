@@ -202,7 +202,9 @@ where
         let scan_range = self.scan_range(keyspace_id.0, range, direction)?;
         self.sequencer.wait_for_safe_read(ts).await?;
 
-        let _guard = self.scan_locks.scan();
+        // TODO: We don't need to make one of these if this isn't a userland keyspace, which would
+        // mean a little less bookkeeping in scan_locks.
+        let scan_guard = self.scan_locks.scan();
 
         // range                          |-----------|
         // self.range               |---------|
@@ -263,6 +265,10 @@ where
                     }
                 }
                 maybe_cursor = conflict_continue_cursor;
+            }
+
+            if let Some(txid) = scan_guard.finish(ts, keyspace_id, scanned_range.borrow()) {
+                return Err(InternalError::Conflict(txid));
             }
         }
 

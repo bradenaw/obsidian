@@ -474,14 +474,13 @@ impl ActiveTabletInner {
         tx_outcome: TxOutcome,
         keys: BTreeSet<Key>,
     ) -> anyhow::Result<()> {
-        let mut promoted_any = false;
-        if let TxOutcome::Committed(commit_ts) = tx_outcome {
-            let _guard = self
-                .inner
-                .key_locks
-                .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
-                .await;
+        let _guard = self
+            .inner
+            .key_locks
+            .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
+            .await;
 
+        if let TxOutcome::Committed(commit_ts) = tx_outcome {
             let mut promote_muts = BTreeMap::new();
             for (keyspace_id, key_bytes) in &keys {
                 let pending_keyspace_id = keyspace_id.pending().ok_or_else(|| {
@@ -494,14 +493,6 @@ impl ActiveTabletInner {
                     .unsafe_get_latest_record(pending_keyspace_id, &key_bytes)
                     .await?
                 {
-                    if commit_ts <= pending_ts {
-                        return Err(anyhow!(
-                            "commit_ts <= pending_ts: {} <= {}",
-                            commit_ts,
-                            pending_ts
-                        ));
-                    }
-
                     let pending_mut = PendingMutation::decode(&raw_pending_mut)?;
                     if pending_mut.txid != txid {
                         // There is a pending mutation there but it's for a different transaction, which
@@ -510,35 +501,28 @@ impl ActiveTabletInner {
                         continue;
                     }
 
+                    if commit_ts <= pending_ts {
+                        return Err(anyhow!(
+                            "commit_ts <= pending_ts: {} <= {}",
+                            commit_ts,
+                            pending_ts
+                        ));
+                    }
+
                     promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
                 }
             }
 
             if !promote_muts.is_empty() {
-                promoted_any = true;
+                self.inner.scan_locks.cleanup(
+                    txid,
+                    commit_ts,
+                    promote_muts.keys().cloned().collect(),
+                );
                 self.inner.lsm.write(commit_ts, promote_muts).await?;
             }
         }
 
-        if promoted_any {
-            // Important: this fence protects against a race in scan. Without it, it would be
-            // possible for a scan to observe neither this promoted record nor the pending record,
-            // and elide this key entirely in its results: the scan reads the page of records, then
-            // we come and clean up, and then the scan looks for conflicts, not finding any because
-            // we already removed it.
-            //
-            // This fence guarantees that any concurrent scans complete before we remove the pending
-            // record.
-            //
-            // Do this without holding the key locks.
-            self.inner.scan_locks.cleanup_fence().await;
-        }
-
-        let _guard = self
-            .inner
-            .key_locks
-            .write_lock_all(keys.iter().map(|(_, key_bytes)| &key_bytes[..]))
-            .await;
         let mut remove_pending_muts = BTreeMap::new();
         let mut resolve_ts = Timestamp::ZERO;
         for (keyspace_id, key_bytes) in &keys {
