@@ -4,6 +4,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::anyhow;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use im::OrdSet;
@@ -66,6 +67,14 @@ impl SubprocessNodes {
             .port(OTEL_UI_PORT)
             .port(OTEL_OTLP_GRPC_PORT)
             .port(OTEL_OTLP_HTTP_PORT)
+            .mount(
+                PathBuf::from(env::var("CARGO_WORKSPACE_ROOT")?)
+                    .join("dashboards")
+                    .to_str()
+                    .ok_or_else(|| anyhow!("$CARGO_WORKSPACE_ROOT/dashboards not valid unicode"))?,
+                "/otel-lgtm/grafana/conf/provisioning/dashboards",
+                true,
+            )
             .spawn()?;
 
         containers

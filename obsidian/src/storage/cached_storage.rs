@@ -17,6 +17,8 @@ use obsidian_external::FileName;
 use obsidian_external::FileReader;
 use obsidian_external::FileWriter;
 use obsidian_external::Storage;
+use opentelemetry::global;
+use opentelemetry::metrics::Counter;
 
 /// CachedStorage wraps another implementation of `Storage`, holding pages in an
 /// approximately-LRU in-memory cache.
@@ -250,6 +252,10 @@ impl FileReader for GetCacher {
 struct Cache<K, V> {
     random_state: RandomState,
     stripes: Vec<RwLock<CacheStripe<K, V>>>,
+
+    populates: Counter<u64>,
+    hits: Counter<u64>,
+    misses: Counter<u64>,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Cache<K, V> {
@@ -260,18 +266,30 @@ impl<K: Eq + Hash + Clone, V: Clone> Cache<K, V> {
             stripes.push(RwLock::new(CacheStripe::new(stripe_size)));
         }
 
+        let meter = global::meter("obsidian.page_cache");
+
         Self {
             random_state: RandomState::new(),
             stripes,
+
+            populates: meter.u64_counter("obsidian.cache.populates").build(),
+            hits: meter.u64_counter("obsidian.cache.hits").build(),
+            misses: meter.u64_counter("obsidian.cache.misses").build(),
         }
     }
 
     fn insert(&self, k: K, v: V) {
-        self.stripe_for(&k).write().unwrap().insert(k, v)
+        self.stripe_for(&k).write().unwrap().insert(k, v);
+        self.populates.add(1, &[]);
     }
 
     fn get(&self, k: &K) -> Option<V> {
-        self.stripe_for(k).read().unwrap().get(k)
+        let v = self.stripe_for(k).read().unwrap().get(k);
+        match v {
+            Some(_) => self.hits.add(1, &[]),
+            None => self.misses.add(1, &[]),
+        }
+        v
     }
 
     fn remove(&self, k: &K) {

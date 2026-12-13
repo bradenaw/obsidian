@@ -1,2 +1,6 @@
 [build]
 rustflags = ["--cfg", "tokio_unstable"]
+
+[env]
+# Here so that tests can find source files for e.g. mounting into test containers.
+CARGO_WORKSPACE_ROOT = { value = "", relative = true }
