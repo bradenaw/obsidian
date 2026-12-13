@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -108,6 +109,10 @@ impl ShardMetaTablet {
 
         tablet.0.spawn(async |inner| {
             inner.cleanup_committed_outcomes(commit_receiver).await;
+        });
+
+        tablet.0.spawn(async |inner| {
+            inner.abort_long_waits().await;
         });
 
         tablet
@@ -561,7 +566,7 @@ impl Waiters {
         }
     }
 
-    async fn wait(&self, txid: Txid) {
+    fn wait(&self, txid: Txid) -> impl Future<Output = ()> {
         let mut rx = {
             let mut inner = self.inner.lock().unwrap();
             let new = !inner.by_txid.contains_key(&txid);
@@ -577,7 +582,9 @@ impl Waiters {
             }
             rx
         };
-        _ = rx.changed().await;
+        async move {
+            _ = rx.changed().await;
+        }
     }
 }
 
