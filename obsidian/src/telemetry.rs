@@ -80,9 +80,9 @@ impl MetricsMiddleware {
         let meter = opentelemetry::global::meter("tonic");
 
         Self {
-            responses: meter.u64_counter("grpc.responses").build(),
-            in_flight: meter.i64_up_down_counter("grpc.in_flight").build(),
-            duration_ms: meter.f64_histogram("grpc.duration").build(),
+            responses: meter.u64_counter("grpc.server.responses").build(),
+            in_flight: meter.i64_up_down_counter("grpc.server.in_flight").build(),
+            duration_ms: meter.f64_histogram("grpc.server.duration").build(),
         }
     }
 }
