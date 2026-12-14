@@ -12,9 +12,9 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::Channel;
 use tonic::transport::Uri;
 use tonic_middleware::MiddlewareLayer;
-use tonic_tracing_opentelemetry::middleware::server::OtelGrpcLayer;
 use tower::util::BoxCloneSyncService;
 use tower::ServiceBuilder;
+use uuid::Uuid;
 
 use crate::discovery::Discovery;
 use crate::election::Proposal;
@@ -156,7 +156,7 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
     let journals = JournalsClient::new(pb::external::journals_client::JournalsClient::new(
         BoxCloneSyncService::new(
             ServiceBuilder::new()
-                .layer(OtelGrpcLayer::default())
+                .layer(tonic_tracing_opentelemetry::middleware::client::OtelGrpcLayer::default())
                 .service(
                     Channel::builder(args.journals_addr.parse::<Uri>()?)
                         .connect()
@@ -207,6 +207,17 @@ struct TestJournalsArgs {
 }
 
 async fn cmd_test_journals(args: TestJournalsArgs) -> anyhow::Result<()> {
+    init_telemetry(
+        opentelemetry_sdk::Resource::builder()
+            .with_service_name("obsidian_test_journals")
+            // There must be something that makes this process unique.
+            .with_attribute(opentelemetry::KeyValue::new(
+                "service.instance.id",
+                Uuid::new_v4().to_string(),
+            ))
+            .build(),
+    )?;
+
     let listener = TcpListener::bind(format!("0.0.0.0:{}", args.port)).await?;
     log::info!(
         "running test journals on port {}",

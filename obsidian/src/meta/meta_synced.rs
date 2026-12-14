@@ -312,7 +312,7 @@ impl MetaSyncedInner {
                     }
                 }
             }
-            inner.kv.ts = ts;
+            inner.kv.ts = new_ts;
             inner.kv.clone()
         };
 

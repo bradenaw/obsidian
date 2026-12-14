@@ -868,12 +868,17 @@ mod tests {
                 5_000
             }
         });
+        let concurrency = if let Ok(s) = env::var("WORKLOAD_CONCURRENCY") {
+            s.parse::<usize>()?
+        } else {
+            32
+        };
 
         let wl = WorkloadAppend::new(
             Arc::clone(&obs),
             WorkloadAppendOptions {
                 duration,
-                concurrency: 32,
+                concurrency,
                 n_lists: 10,
                 write_fraction: 0.1,
             },

@@ -723,12 +723,12 @@ impl SupervisorInner {
     // of meta in order to make progress if we ever run into a precondition failure, and
     // meta_synced.wait from inside a meta_synced.subscribe deadlocks.
     async fn background_assign_shards(&self) {
-        Retry::new()
-            .indefinitely::<_, _, (), anyhow::Error>(&async || loop {
-                self.assign_shards_trigger.notified().await;
-                self.assign_shards().await?;
-            })
-            .await
+        loop {
+            self.assign_shards_trigger.notified().await;
+            Retry::new()
+                .indefinitely::<_, _, (), anyhow::Error>(&async || self.assign_shards().await)
+                .await;
+        }
     }
 
     async fn assign_shards(&self) -> anyhow::Result<()> {
