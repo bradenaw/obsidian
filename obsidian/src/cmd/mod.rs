@@ -9,7 +9,12 @@ use obsidian_pb as pb;
 use rs_consul::Consul;
 use tokio::net::TcpListener;
 use tonic::transport::server::TcpIncoming;
+use tonic::transport::Channel;
+use tonic::transport::Uri;
 use tonic_middleware::MiddlewareLayer;
+use tonic_tracing_opentelemetry::middleware::server::OtelGrpcLayer;
+use tower::util::BoxCloneSyncService;
+use tower::ServiceBuilder;
 
 use crate::discovery::Discovery;
 use crate::election::Proposal;
@@ -149,7 +154,15 @@ async fn cmd_node(args: NodeArgs) -> anyhow::Result<()> {
     let meta_synced = Arc::new(MetaSynced::new(discovery.meta()));
 
     let journals = JournalsClient::new(pb::external::journals_client::JournalsClient::new(
-        tonic::transport::Endpoint::from_shared(args.journals_addr)?.connect_lazy(),
+        BoxCloneSyncService::new(
+            ServiceBuilder::new()
+                .layer(OtelGrpcLayer::default())
+                .service(
+                    Channel::builder(args.journals_addr.parse::<Uri>()?)
+                        .connect()
+                        .await?,
+                ),
+        ),
     ));
 
     let node = Node::new(
@@ -200,6 +213,11 @@ async fn cmd_test_journals(args: TestJournalsArgs) -> anyhow::Result<()> {
         listener.local_addr()?.port(),
     );
     tonic::transport::Server::builder()
+        .layer(
+            tonic_tracing_opentelemetry::middleware::server::OtelGrpcLayer::default()
+                .filter(tonic_tracing_opentelemetry::middleware::filters::reject_healthcheck),
+        )
+        .layer(MiddlewareLayer::new(MetricsMiddleware::new()))
         .add_service(pb::external::journals_server::JournalsServer::new(
             JournalsServer::new(Arc::new(MemJournals::<Proposal<JournalEntry>>::new())),
         ))

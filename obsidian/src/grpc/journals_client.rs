@@ -12,22 +12,29 @@ use obsidian_pb as pb;
 use obsidian_util::encode;
 use obsidian_util::Decode;
 use obsidian_util::Encode;
+use tower::util::BoxCloneSyncService;
 
 use crate::JournalSeq;
 use crate::ShardId;
 
+pub type JournalsClientInner = pb::external::journals_client::JournalsClient<
+    BoxCloneSyncService<
+        tonic::codegen::http::Request<tonic::body::Body>,
+        tonic::codegen::http::Response<tonic::body::Body>,
+        tonic::transport::Error,
+    >,
+>;
+
 pub(crate) struct JournalsClient<E> {
     phantom: PhantomData<E>,
-    grpc_client: pb::external::journals_client::JournalsClient<tonic::transport::Channel>,
+    grpc_client: JournalsClientInner,
 }
 
 impl<E> JournalsClient<E>
 where
     E: Encode + Decode + Send + 'static,
 {
-    pub fn new(
-        grpc_client: pb::external::journals_client::JournalsClient<tonic::transport::Channel>,
-    ) -> Self {
+    pub fn new(grpc_client: JournalsClientInner) -> Self {
         Self {
             phantom: PhantomData::default(),
             grpc_client,
@@ -52,7 +59,7 @@ where
 struct JournalClient<E> {
     phantom: PhantomData<E>,
     shard_id: ShardId,
-    grpc_client: pb::external::journals_client::JournalsClient<tonic::transport::Channel>,
+    grpc_client: JournalsClientInner,
 }
 
 #[async_trait]
@@ -129,4 +136,3 @@ fn journal_name(shard_id: ShardId) -> pb::external::JournalName {
         journal_name: Some(pb::external::journal_name::JournalName::ShardId(shard_id.0)),
     }
 }
-
