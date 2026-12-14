@@ -10,3 +10,7 @@ members = [
     "obsidian_util",
 ]
 resolver = "2"
+
+# Compile deps optimized to speed up tests.
+[profile.dev.package."*"]
+opt-level = 2
