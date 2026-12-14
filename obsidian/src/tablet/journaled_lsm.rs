@@ -5,6 +5,8 @@ use std::sync::Arc;
 use obsidian_common::RunId;
 use obsidian_lsm::Lsm;
 use obsidian_util::Retry;
+use tracing::info_span;
+use tracing::Instrument;
 
 use crate::tablet::read_only_lsm::LsmRead;
 use crate::tablet::read_only_lsm::ReadOnlyLsm;
@@ -143,6 +145,7 @@ impl LsmWrite for JournaledLsm {
                     })
                     .collect(),
             ))
+            .instrument(info_span!("journal_append"))
             .await?;
 
         for (key, mutation) in muts {

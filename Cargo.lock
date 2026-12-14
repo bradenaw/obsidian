@@ -2434,6 +2434,7 @@ dependencies = [
  "proptest",
  "rand 0.10.1",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

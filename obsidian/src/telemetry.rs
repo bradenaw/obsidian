@@ -53,6 +53,10 @@ pub(crate) fn init_telemetry(resource: Resource) -> anyhow::Result<()> {
     let tracer = tracer_provider.tracer("obsidian");
 
     opentelemetry::global::set_tracer_provider(tracer_provider);
+    // Needed to propagate traces acros gRPC.
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
 
     let telemetry_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 

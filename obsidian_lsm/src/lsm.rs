@@ -23,6 +23,7 @@ use obsidian_util::merge_sorted_streams;
 use obsidian_util::shortest_between;
 use obsidian_util::IteratorEither;
 use obsidian_util::OrdEqByFirst;
+use tracing::instrument;
 
 use crate::compactor::Compactor;
 use crate::index::Index;
@@ -133,6 +134,7 @@ impl Lsm {
             .await
     }
 
+    #[instrument(skip(self))]
     pub fn write(&self, ts: Timestamp, key: Key, mutation: Mutation) {
         let value = match mutation {
             Mutation::Put(raw_value) => RevisionValue::Regular(raw_value),
