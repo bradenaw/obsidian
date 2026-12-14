@@ -511,15 +511,18 @@ impl ActiveTabletInner {
                         ));
                     }
 
-                    if let Some((real_record_ts, _)) = self
+                    // Make sure we haven't already written the upgraded record.
+                    let already_written = match self
                         .inner
                         .unsafe_get_latest_record(*keyspace_id, &key_bytes)
                         .await?
                     {
-                        // Make sure we haven't already written the upgraded record.
-                        if real_record_ts < commit_ts {
-                            promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
-                        }
+                        Some((real_record_ts, _)) => real_record_ts >= commit_ts,
+                        None => false,
+                    };
+
+                    if !already_written {
+                        promote_muts.insert((*keyspace_id, key_bytes.clone()), pending_mut.m);
                     }
                 }
 
