@@ -39,29 +39,34 @@ where
         }
     }
 
-    fn read(
-        &self,
-        first: JournalSeq,
-    ) -> Pin<Box<dyn Stream<Item = anyhow::Result<(JournalSeq, E)>> + Send + '_>> {
-        Box::pin(try_stream! {
-            let mut i = first;
-            loop {
-                let entry = {
-                    let inner = self.inner.read().unwrap();
-                    if i < inner.offset {
-                        Err(anyhow::anyhow!("fell behind"))
-                    } else {
-                        let offset = (i.0 - inner.offset.0) as usize;
-                        if offset >= inner.entries.len() {
-                            break;
-                        }
-                        Ok(inner.entries[offset].clone())
-                    }
-                }?;
-                yield (i, entry);
-                i = JournalSeq(i.0+1);
+    fn read_page(&self, first: JournalSeq) -> anyhow::Result<Vec<(JournalSeq, E)>> {
+        let inner = self.inner.read().unwrap();
+        inner.next_page(first)
+    }
+}
+
+impl<E> MemJournalInner<E>
+where
+    E: Clone + Send + Sync + 'static,
+{
+    // It's inefficient to keep taking and releasing the locks so grab a whole page of entries while
+    // we're here.
+    fn next_page(&self, first: JournalSeq) -> anyhow::Result<Vec<(JournalSeq, E)>> {
+        if first < self.offset {
+            return Err(anyhow::anyhow!("fell behind"));
+        }
+
+        let mut results = vec![];
+        let mut i = first;
+        while results.len() < 50 {
+            let offset = (i.0 - self.offset.0) as usize;
+            if offset >= self.entries.len() {
+                break;
             }
-        })
+            results.push((i, self.entries[offset].clone()));
+            i.0 += 1;
+        }
+        Ok(results)
     }
 }
 
@@ -96,10 +101,15 @@ where
             let mut highest_seqno = self.highest_seqno.clone();
             loop {
                 highest_seqno.borrow_and_update();
-                let mut r = Box::pin(self.read(i));
-                while let Some((seqno, entry)) = r.next().await.transpose()? {
-                    yield (seqno, entry);
-                    i = JournalSeq(seqno.0 + 1);
+                loop {
+                    let page = self.read_page(i)?;
+                    if page.is_empty() {
+                        break;
+                    }
+                    for (seqno, entry) in page {
+                        yield (seqno, entry);
+                        i = JournalSeq(seqno.0 + 1);
+                    }
                 }
                 let _ = highest_seqno
                     .changed()
@@ -153,9 +163,23 @@ mod tests {
     }
 
     fn write_timestamps(
-        iter: impl IntoIterator<Item = (JournalSeq, TabletJournalEntry)>,
+        journal: &MemJournal<TabletJournalEntry>,
+        first: JournalSeq,
     ) -> Vec<(JournalSeq, Timestamp)> {
-        iter.into_iter().map(write_timestamp).collect()
+        let mut out = vec![];
+        let mut i = first;
+        loop {
+            let page = journal.read_page(i).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for (seq, entry) in page {
+                out.push(write_timestamp((seq, entry)));
+                i = JournalSeq(seq.0 + 1);
+            }
+        }
+
+        out
     }
 
     #[tokio::test]
@@ -169,7 +193,7 @@ mod tests {
         assert_eq!(wal.oldest_available().await?, JournalSeq(1));
 
         assert_eq!(
-            write_timestamps(wal.read(JournalSeq(2)).try_collect::<Vec<_>>().await?),
+            write_timestamps(&wal, JournalSeq(2)),
             vec![(JournalSeq(2), Timestamp(2)), (JournalSeq(3), Timestamp(3))]
         );
 
@@ -196,9 +220,9 @@ mod tests {
         wal.trim(JournalSeq(3)).await?;
 
         assert_eq!(wal.oldest_available().await?, JournalSeq(3));
-        assert_matches!(wal.read(JournalSeq(2)).next().await, Some(Err(_)));
+        assert_matches!(wal.read_page(JournalSeq(2)), Err(_));
         assert_eq!(
-            write_timestamps(wal.read(JournalSeq(3)).try_collect::<Vec<_>>().await?),
+            write_timestamps(&wal, JournalSeq(3)),
             vec![(JournalSeq(3), Timestamp(3)), (JournalSeq(4), Timestamp(4))]
         );
 
