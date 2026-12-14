@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use crate::Journal;
 
 pub struct MemJournal<E> {
-    inner: Mutex<MemJournalInner<E>>,
+    inner: RwLock<MemJournalInner<E>>,
     highest_seqno_send: watch::Sender<JournalSeq>,
     highest_seqno: watch::Receiver<JournalSeq>,
 }
@@ -24,12 +24,12 @@ struct MemJournalInner<E> {
 
 impl<E> MemJournal<E>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
 {
     pub fn new() -> Self {
         let (highest_seqno_send, highest_seqno) = watch::channel(JournalSeq(0));
         Self {
-            inner: Mutex::new(MemJournalInner {
+            inner: RwLock::new(MemJournalInner {
                 entries: VecDeque::new(),
                 // Eslewhere assumes that JournalSeq(0) never exists.
                 offset: JournalSeq(1),
@@ -47,7 +47,7 @@ where
             let mut i = first;
             loop {
                 let entry = {
-                    let inner = self.inner.lock().unwrap();
+                    let inner = self.inner.read().unwrap();
                     if i < inner.offset {
                         Err(anyhow::anyhow!("fell behind"))
                     } else {
@@ -67,7 +67,7 @@ where
 
 impl<E> Default for MemJournal<E>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
 {
     fn default() -> Self {
         Self::new()
@@ -77,10 +77,10 @@ where
 #[async_trait]
 impl<E> Journal<E> for MemJournal<E>
 where
-    E: Clone + Send + 'static,
+    E: Clone + Send + Sync + 'static,
 {
     async fn append(&self, entry: E) -> anyhow::Result<JournalSeq> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let seqno = JournalSeq(inner.offset.0 + (inner.entries.len() as u64));
         inner.entries.push_back(entry);
         let _ = self.highest_seqno_send.send(seqno);
@@ -113,11 +113,11 @@ where
     }
 
     async fn oldest_available(&self) -> anyhow::Result<JournalSeq> {
-        Ok(self.inner.lock().unwrap().offset)
+        Ok(self.inner.read().unwrap().offset)
     }
 
     async fn trim(&self, before: JournalSeq) -> anyhow::Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         while inner.offset < before && !inner.entries.is_empty() {
             inner.offset = JournalSeq(inner.offset.0 + 1);
             inner.entries.pop_front();

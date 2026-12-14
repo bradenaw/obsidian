@@ -771,6 +771,7 @@ impl Decode for Txid {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -860,10 +861,18 @@ mod tests {
         obs.create_keyspace(KeyspaceId(ColoGroupId(1), 1)).await?;
         obs.create_keyspace(KeyspaceId(ColoGroupId(1), 2)).await?;
 
+        let duration = Duration::from_millis({
+            if let Ok(s) = env::var("WORKLOAD_DURATION_MS") {
+                s.parse::<u64>()?
+            } else {
+                5_000
+            }
+        });
+
         let wl = WorkloadAppend::new(
             Arc::clone(&obs),
             WorkloadAppendOptions {
-                duration: Duration::from_millis(5_000),
+                duration,
                 concurrency: 32,
                 n_lists: 10,
                 write_fraction: 0.1,
