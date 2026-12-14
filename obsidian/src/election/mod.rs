@@ -33,6 +33,8 @@ use tokio::time::interval;
 use tokio::time::sleep_until;
 use tokio::time::Instant;
 use tokio_stream::wrappers::IntervalStream;
+use tracing::info_span;
+use tracing::Instrument;
 use uuid::Uuid;
 
 pub(crate) use crate::election::proposal::Proposal;
@@ -226,7 +228,10 @@ where
                 unreachable!();
             }
         };
-        let accepted = wait.wait(seq).await;
+        let accepted = wait
+            .wait(seq)
+            .instrument(info_span!("wait for accept"))
+            .await;
         if !accepted {
             return Err(anyhow!("{} entry not accepted", self.name));
         }
@@ -565,56 +570,57 @@ where
                         .transpose()?
                         .ok_or_else(|| anyhow!("{} journal tail ended", self.name))?;
 
-                    self.accepted_seqs.observe(seq);
-
                     match ratification {
-                        Ratification::Accepted(proposal) => match proposal.proposal_type {
-                            ProposalType::Acquire{lease_end, ..} => {
-                                self.checkpoints.lock().unwrap().push(Instant::now(), seq);
-                                current_lease = Some((proposal.participant_id, lease_end));
-                                if proposal.participant_id == participant_id {
-                                    let start = pending_acquire
-                                            .ok_or_else(|| {
-                                                anyhow!("{} received acquire that was not pending", self.name)
-                                            })?;
-                                    pending_acquire = None;
-                                    self
-                                        .promote_or_extend(participant_id, seq, lease_end, start)
-                                        .await?;
-                                    self_lease_expiration = Some(
-                                        start + self.lease_duration - self.lease_grace_period,
-                                    );
-                                } else {
-                                    self.demote_if_leader().await?;
-                                    self_lease_expiration = None;
-                                }
-                            },
-                            ProposalType::Relinquish => {
-                                current_lease = None;
-                                if proposal.participant_id == participant_id {
-                                    self.demote_if_leader().await?;
-                                    self_lease_expiration = None;
-                                }
-                            },
-                            ProposalType::Append(entry) => {
-                                self.process(seq, entry).await;
-                            },
-                            ProposalType::Heartbeat => {
-                                if proposal.participant_id == participant_id {
-                                    pending_heartbeat = false;
-
-                                    // Receiving a heartbeat of our own means we're as close to
-                                    // 'now' in the journal as we can be, since we only ever have
-                                    // one in flight.
-                                    let current_lease_expired = match current_lease {
-                                        Some((_, lease_end)) => Timestamp::now() > lease_end,
-                                        None => true,
-                                    };
-                                    if current_lease_expired && pending_acquire.is_none() {
-                                        try_acquire = true;
+                        Ratification::Accepted(proposal) => {
+                            self.accepted_seqs.observe(seq);
+                            match proposal.proposal_type {
+                                ProposalType::Acquire{lease_end, ..} => {
+                                    self.checkpoints.lock().unwrap().push(Instant::now(), seq);
+                                    current_lease = Some((proposal.participant_id, lease_end));
+                                    if proposal.participant_id == participant_id {
+                                        let start = pending_acquire
+                                                .ok_or_else(|| {
+                                                    anyhow!("{} received acquire that was not pending", self.name)
+                                                })?;
+                                        pending_acquire = None;
+                                        self
+                                            .promote_or_extend(participant_id, seq, lease_end, start)
+                                            .await?;
+                                        self_lease_expiration = Some(
+                                            start + self.lease_duration - self.lease_grace_period,
+                                        );
+                                    } else {
+                                        self.demote_if_leader().await?;
+                                        self_lease_expiration = None;
                                     }
-                                }
-                            },
+                                },
+                                ProposalType::Relinquish => {
+                                    current_lease = None;
+                                    if proposal.participant_id == participant_id {
+                                        self.demote_if_leader().await?;
+                                        self_lease_expiration = None;
+                                    }
+                                },
+                                ProposalType::Append(entry) => {
+                                    self.process(seq, entry).await;
+                                },
+                                ProposalType::Heartbeat => {
+                                    if proposal.participant_id == participant_id {
+                                        pending_heartbeat = false;
+
+                                        // Receiving a heartbeat of our own means we're as close to
+                                        // 'now' in the journal as we can be, since we only ever have
+                                        // one in flight.
+                                        let current_lease_expired = match current_lease {
+                                            Some((_, lease_end)) => Timestamp::now() > lease_end,
+                                            None => true,
+                                        };
+                                        if current_lease_expired && pending_acquire.is_none() {
+                                            try_acquire = true;
+                                        }
+                                    }
+                                },
+                            }
                         },
                         Ratification::Rejected(proposal) => {
                             if let ProposalType::Acquire{..} = proposal.proposal_type {

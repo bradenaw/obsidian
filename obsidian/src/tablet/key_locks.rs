@@ -2,6 +2,8 @@ use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
+use tracing::instrument;
+
 pub(crate) struct KeyLocks {
     buckets: Vec<tokio::sync::RwLock<()>>,
     random_state: RandomState,
@@ -17,6 +19,7 @@ impl KeyLocks {
         }
     }
 
+    #[instrument(skip_all, name = "KeyLocks::read_lock_all")]
     pub async fn read_lock_all<'a, 'b>(
         &'a self,
         read: impl Iterator<Item = &'b [u8]>,
@@ -24,10 +27,12 @@ impl KeyLocks {
         self.lock_all(read, std::iter::empty()).await
     }
 
+    #[instrument(skip_all, name = "KeyLocks::read_lock")]
     pub async fn read_lock<'a>(&'a self, key: &[u8]) -> KeyLocksGuard<'a> {
         self.read_lock_all(std::iter::once(key)).await
     }
 
+    #[instrument(skip_all, name = "KeyLocks::write_lock_all")]
     pub async fn write_lock_all<'a, 'b>(
         &'a self,
         write: impl Iterator<Item = &'b [u8]>,
@@ -35,10 +40,12 @@ impl KeyLocks {
         self.lock_all(std::iter::empty(), write).await
     }
 
+    #[instrument(skip_all, name = "KeyLocks::write_lock")]
     pub async fn write_lock<'a>(&'a self, key: &[u8]) -> KeyLocksGuard<'a> {
         self.write_lock_all(std::iter::once(key)).await
     }
 
+    #[instrument(skip_all, name = "KeyLocks::lock_all")]
     pub async fn lock_all<'a, 'b, 'c>(
         &'a self,
         read: impl Iterator<Item = &'b [u8]>,

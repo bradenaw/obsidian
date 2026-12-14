@@ -5,7 +5,6 @@ use std::sync::RwLock;
 use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::Stream;
-use futures::StreamExt;
 use obsidian_common::JournalSeq;
 use tokio::sync::watch;
 
