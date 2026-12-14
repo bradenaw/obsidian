@@ -188,6 +188,17 @@ impl<'a> ContainerBuilder<'a> {
         self
     }
 
+    pub fn envs<K, V>(mut self, kvs: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (key, value) in kvs {
+            self.env.insert(key.into(), value.into());
+        }
+        self
+    }
+
     /// Adds an argument that will be passed to the container's command.
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());

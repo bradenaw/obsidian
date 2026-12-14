@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env;
 use std::future::Future;
@@ -44,6 +45,8 @@ const OTEL_CONTAINER_NAME: &str = "otel";
 const OTEL_UI_PORT: u16 = 3000;
 const OTEL_OTLP_GRPC_PORT: u16 = 4317;
 const OTEL_OTLP_HTTP_PORT: u16 = 4318;
+/// Must match the Prometheus timeInterval in datasources/grafana-datasources.yaml.
+const OTEL_METRIC_EXPORT_INTERVAL_MS: u64 = 5000;
 
 const NODE_PORTS_START: u16 = 8001;
 
@@ -61,6 +64,8 @@ impl SubprocessNodes {
     pub async fn new() -> anyhow::Result<(Self, impl Future<Output = anyhow::Error>)> {
         let (mut containers, container_exited) = Containers::new().await?;
 
+        let workspace_root = PathBuf::from(env::var("CARGO_WORKSPACE_ROOT")?);
+
         containers
             .new_container(OTEL_CONTAINER_NAME)
             .image(OTEL_IMAGE)
@@ -68,11 +73,22 @@ impl SubprocessNodes {
             .port(OTEL_OTLP_GRPC_PORT)
             .port(OTEL_OTLP_HTTP_PORT)
             .mount(
-                PathBuf::from(env::var("CARGO_WORKSPACE_ROOT")?)
-                    .join("dashboards")
+                workspace_root
+                    .join("grafana/dashboards")
                     .to_str()
-                    .ok_or_else(|| anyhow!("$CARGO_WORKSPACE_ROOT/dashboards not valid unicode"))?,
+                    .ok_or_else(|| {
+                        anyhow!("$CARGO_WORKSPACE_ROOT/grafana/dashboards not valid unicode")
+                    })?,
                 "/otel-lgtm/grafana/conf/provisioning/dashboards",
+                true,
+            )
+            // Replaces the image's own datasources file.
+            .mount(
+                workspace_root
+                    .join("grafana/grafana-datasources.yaml")
+                    .to_str()
+                    .ok_or_else(|| anyhow!("$CARGO_WORKSPACE_ROOT/grafana not valid unicode"))?,
+                "/otel-lgtm/grafana/conf/provisioning/datasources/grafana-datasources.yaml",
                 true,
             )
             .spawn()?;
@@ -115,6 +131,7 @@ impl SubprocessNodes {
             .new_container(JOURNALS_CONTAINER_NAME)
             .port(JOURNALS_PORT)
             .mount(cargo_bin.to_string_lossy(), "/cargo-bin", true /*ro*/)
+            .envs(otel_env())
             .env("RUST_LOG", "info")
             .env("RUST_BACKTRACE", "1")
             .arg("/cargo-bin/obsidian")
@@ -188,16 +205,9 @@ impl TestNodes for SubprocessNodes {
             )
             // Necessary to trick rustls, needed for S3 client.
             .mount("/etc/ssl/certs", "/etc/ssl/certs", true /*ro*/)
+            .envs(otel_env())
             .env("AWS_REGION", AWS_REGION)
-            .env(
-                "OTEL_EXPORTER_OTLP_ENDPOINT",
-                format!("http://{}:{}", OTEL_CONTAINER_NAME, OTEL_OTLP_GRPC_PORT),
-            )
-            .env("OTEL_EXPORTER_OTLP_INSECURE", "true")
-            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
-            .env("OTEL_METRIC_EXPORT_INTERVAL", "5000") // milliseconds
             .env("OTEL_SERVICE_NAME", "obsidian")
-            .env("OTEL_TRACES_SAMPLER", "parentbased_always_on")
             .env("RUST_BACKTRACE", "1")
             .env("RUST_LOG", "debug")
             .arg("/cargo-bin/obsidian")
@@ -240,6 +250,23 @@ impl NodeDiscovery for SubprocessNodes {
     fn node_ids(&self) -> (OrdSet<NodeId>, Box<dyn Future<Output = ()> + Send + Unpin>) {
         self.inner_nodes.node_ids()
     }
+}
+
+/// Configures an obsidian process to export its telemetry to the otel container.
+fn otel_env() -> BTreeMap<&'static str, String> {
+    BTreeMap::from([
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            format!("http://{}:{}", OTEL_CONTAINER_NAME, OTEL_OTLP_GRPC_PORT),
+        ),
+        ("OTEL_EXPORTER_OTLP_INSECURE", "true".to_string()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc".to_string()),
+        (
+            "OTEL_METRIC_EXPORT_INTERVAL",
+            OTEL_METRIC_EXPORT_INTERVAL_MS.to_string(),
+        ),
+        ("OTEL_TRACES_SAMPLER", "parentbased_always_on".to_string()),
+    ])
 }
 
 async fn wait_port(port: u16) {
